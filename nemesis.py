@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""NEMESIS 3.0 prototype: Stockfish-backed UCI engine, not a neural-net fork."""
+import os
+import sys
+import threading
+import random
+import chess
+import chess.engine
+
+VERSION = "3.0.0-alpha"
+# Curated seed repertoire. Each entry is a legal SAN line, favoring one side.
+LINES = [
+    ("w", "e4 e5 Nf3 Nc6 Bb5 a6 Ba4 Nf6 O-O Be7 Re1 b5 Bb3 d6 c3 O-O h3"),
+    ("w", "e4 e5 Nf3 Nc6 Bb5 a6 Ba4 Nf6 O-O Be7 Qe2 b5 Bb3 O-O c3"),
+    ("w", "e4 e5 Nf3 Nc6 Bb5 Nf6 O-O Nxe4 d4 Nd6 Bxc6 dxc6 dxe5 Nf5 Qxd8+ Kxd8"),
+    ("w", "e4 e5 Nf3 Nc6 Bb5 a6 Ba4 Nf6 O-O Be7 Re1 b5 Bb3 O-O a4"),
+    ("w", "e4 e5 Nf3 Nc6 Bb5 f5 Nc3 fxe4 Nxe4 Nf6"),
+    ("w", "e4 c5 Nf3 d6 d4 cxd4 Nxd4 Nf6 Nc3 a6 Be3"),
+    ("w", "e4 c5 Nf3 Nc6 d4 cxd4 Nxd4 Nf6 Nc3 e5 Ndb5"),
+    ("w", "e4 e6 d4 d5 Nc3 Nf6 e5"),
+    ("w", "e4 c6 d4 d5 e5 Bf5 Nf3"),
+    ("w", "e4 d5 exd5 Qxd5 Nc3"),
+    ("b", "e4 e5 Nf3 Nc6 Bb5 a6 Ba4 Nf6 O-O Be7 Re1 b5 Bb3 O-O c3 d5 exd5 Nxd5 Nxe5 Nxe5 Rxe5 c6 d4 Bd6 Re1 Qh4 g3 Qh3"),
+    ("b", "e4 e5 Nf3 Nc6 Bb5 a6 Ba4 Nf6 O-O Be7 Re1 b5 Bb3 O-O a4 Bb7"),
+    ("b", "e4 e5 Nf3 Nc6 Bb5 a6 Ba4 Nf6 O-O Be7 Re1 b5 Bb3 d6 c3 O-O"),
+    ("b", "e4 e5 Nf3 Nc6 Bb5 f5 Nc3 fxe4 Nxe4 Nf6"),
+    ("b", "e4 e5 Nf3 Nc6 Bc4 Nf6 d3 Bc5"),
+    ("b", "e4 e5 Nf3 Nc6 d4 exd4 Nxd4 Nf6"),
+    ("b", "e4 c5 Nf3 d6 d4 cxd4 Nxd4 Nf6 Nc3 a6"),
+    ("b", "e4 c5 Nf3 Nc6 d4 cxd4 Nxd4 Nf6 Nc3 e5"),
+    ("b", "d4 Nf6 c4 g6 Nc3 Bg7 e4 d6 Nf3 O-O Be2 e5"),
+    ("b", "d4 Nf6 c4 g6 Nc3 d5 cxd5 Nxd5 e4 Nxc3 bxc3 Bg7"),
+    ("b", "d4 Nf6 Nf3 g6 Bf4 Bg7 e3 O-O"),
+    ("b", "c4 Nf6 Nc3 e5"),
+    ("b", "Nf3 Nf6 g3 g6 Bg2 Bg7"),
+]
+VALUES = {chess.PAWN:1, chess.KNIGHT:3, chess.BISHOP:3, chess.ROOK:5, chess.QUEEN:9, chess.KING:0}
+def key(board):
+    return " ".join(board.fen().split()[:4])
+
+def make_book():
+    book = {}
+    for side, line in LINES:
+        board = chess.Board()
+        for san in line.split():
+            move = board.parse_san(san)
+            if board.turn == (side == "w"):
+                book.setdefault(key(board), set()).add(move)
+            board.push(move)
+    return book
+
+BOOK = make_book()
+
+def material(board):
+    return sum(VALUES[p.piece_type] for p in board.piece_map().values())
+
+def zone_pressure(board, color):
+    king = board.king(not color)
+    if king is None:
+        return 0
+    zone = chess.SquareSet(chess.BB_KING_ATTACKS[king] | chess.BB_SQUARES[king])
+    return sum(min(2, len(board.attackers(color, sq))) for sq in zone)
+
+def threats(board, color):
+    # A proxy for latent pressure, not proof of a winning tactic.
+    return sum(min(5, VALUES[p.piece_type]) for sq,p in board.piece_map().items()
+               if p.color != color and p.piece_type != chess.KING
+               and board.is_attacked_by(color, sq)
+               and not board.is_attacked_by(not color, sq))
+
+def phase(board, evaluation):
+    if material(board) <= 20 or evaluation >= 250:
+        return "precision"
+    if board.fullmove_number <= 8:
+        return "observer"
+    if zone_pressure(board, board.turn) >= 6:
+        return "executioner"
+    return "strangler"
+
+def style(board, move, mode):
+    color = board.turn
+    quiet = not board.is_capture(move) and not board.gives_check(move)
+    baseline = zone_pressure(board, color)
+    nxt = board.copy(stack=False)
+    nxt.push(move)
+    mobility = nxt.legal_moves.count()
+    pressure = zone_pressure(nxt, color) - baseline
+    latent = threats(nxt, color)
+    restrict = 18 - mobility
+    if mode == "observer":
+        return 8*pressure + 2*restrict + 3*latent + 4*quiet
+    if mode == "strangler":
+        return 5*pressure + 5*restrict + 6*latent + 9*quiet
+    if mode == "executioner":
+        return 12*pressure + 3*restrict + 7*latent + 5*quiet + 7*board.gives_check(move)
+    return 0
+
+def select(board, infos, max_loss=40):
+    ranked = sorted(infos, key=lambda i:i["score"].pov(board.turn).score(mate_score=100000), reverse=True)
+    best = ranked[0]
+    best_score = best["score"].pov(board.turn).score(mate_score=100000)
+    if any(i["score"].pov(board.turn).is_mate() for i in ranked) or best_score <= -250:
+        return best["pv"][0], "precision"
+    mode = phase(board, best_score)
+    cap = min(max_loss, {"observer":25, "strangler":40, "executioner":50, "precision":8}[mode])
+    candidates = [i for i in ranked if best_score-i["score"].pov(board.turn).score(mate_score=100000) <= cap]
+    def score(i):
+        move = i["pv"][0]
+        cp = i["score"].pov(board.turn).score(mate_score=100000)
+        book_bonus = 55 if move in BOOK.get(key(board), ()) and mode == "observer" else 0
+        return cp + style(board, move, mode) + book_bonus
+    return max(candidates, key=score)["pv"][0], mode
+
+class UCI:
+    def __init__(self):
+        self.engine = None
+        self.board = chess.Board()
+        self.thread = None
+        self.cancel = threading.Event()
+        self.depth = 13
+        self.loss = 40
+        self.multipv = 6
+        self.threads = 1
+        self.hash = 64
+        self.lock = threading.Lock()
+    def send(self, text):
+        with self.lock:
+            print(text, flush=True)
+    def open(self):
+        if self.engine is None:
+            self.engine = chess.engine.SimpleEngine.popen_uci(os.environ.get("STOCKFISH_PATH", "stockfish"))
+        self.engine.configure({"Threads":self.threads, "Hash":self.hash})
+    def stop(self):
+        self.cancel.set()
+        if self.thread is not None:
+            self.thread.join()
+            self.thread = None
+    def position(self, args):
+        if args[0] == "startpos":
+            b = chess.Board()
+            tail = args[1:]
+        elif args[0] == "fen":
+            b = chess.Board(" ".join(args[1:7]))
+            tail = args[7:]
+        else:
+            raise ValueError("expected startpos or fen")
+        if tail:
+            if tail[0] != "moves":
+                raise ValueError("expected moves")
+            for uci in tail[1:]:
+                b.push_uci(uci)
+        self.board = b
+    def search(self, board, args):
+        roots = list(board.legal_moves)
+        try:
+            fields = {}
+            idx = 0
+            while idx < len(args):
+                word = args[idx]; idx += 1
+                if word == "searchmoves":
+                    moves = []
+                    while idx < len(args):
+                        try:
+                            m = board.parse_uci(args[idx])
+                        except ValueError:
+                            break
+                        moves.append(m); idx += 1
+                    roots = moves
+                elif word in ("wtime","btime","winc","binc","movetime","depth","nodes","movestogo","mate") and idx < len(args):
+                    fields[word] = int(args[idx]); idx += 1
+            if not roots:
+                self.send("bestmove 0000")
+                return
+            clock = fields.get("wtime" if board.turn else "btime")
+            inc = fields.get("winc" if board.turn else "binc",0)
+            budget = fields.get("movetime", 1000 if clock is None else min(max(10, clock-60), max(10, clock//30+inc//2)))
+            budget = min(3000, max(5, budget))
+            self.open()
+            limit = chess.engine.Limit(time=budget/1000, depth=min(self.depth, fields.get("depth",self.depth)), nodes=fields.get("nodes"))
+            latest = {}
+            with self.engine.analysis(board, limit, multipv=min(self.multipv,len(roots)), root_moves=roots) as analysis:
+                for info in analysis:
+                    if "pv" in info and "score" in info and info["pv"]:
+                        latest[info.get("multipv",1)] = info
+                    if self.cancel.is_set():
+                        analysis.stop()
+                        break
+            # Use only complete, same-depth candidates so a partial iteration cannot distort the gate.
+            if latest:
+                depth = min(i.get("depth",0) for i in latest.values())
+                coherent = [i for i in latest.values() if i.get("depth",0)==depth]
+                if len(coherent)!=len(latest):
+                    coherent = [latest[1]] if 1 in latest else []
+                if coherent:
+                    move, mode = select(board, coherent, self.loss)
+                    self.send("info string NEMESIS phase "+mode)
+                    self.send("bestmove "+move.uci())
+                    return
+            self.send("bestmove "+roots[0].uci())
+        except Exception as exc:
+            self.send("info string engine error: "+str(exc).replace("\n"," "))
+            self.send("bestmove "+(roots[0].uci() if roots else "0000"))
+    def run(self):
+        for raw in sys.stdin:
+            parts=raw.strip().split()
+            if not parts: continue
+            cmd,*args=parts
+            try:
+                if cmd=="uci":
+                    self.send("id name NEMESIS "+VERSION)
+                    self.send("id author NOVA / Stockfish contributors")
+                    for name,default,lo,hi in [("Depth",13,1,40),("MaxLoss",40,0,100),("MultiPV",6,1,12),("Threads",1,1,16),("Hash",64,16,1024)]:
+                        self.send(f"option name {name} type spin default {default} min {lo} max {hi}")
+                    self.send("uciok")
+                elif cmd=="isready":
+                    self.send("readyok")
+                elif cmd=="setoption":
+                    self.stop()
+                    name=args[1].lower()
+                    attr,lo,hi={"depth":("depth",1,40),"maxloss":("loss",0,100),"multipv":("multipv",1,12),"threads":("threads",1,16),"hash":("hash",16,1024)}[name]
+                    setattr(self,attr,max(lo,min(hi,int(args[-1]))))
+                elif cmd=="position":
+                    self.stop(); self.position(args)
+                elif cmd=="go":
+                    self.stop(); self.cancel.clear()
+                    self.thread=threading.Thread(target=self.search,args=(self.board.copy(),args),daemon=True)
+                    self.thread.start()
+                elif cmd=="stop":
+                    self.stop()
+                elif cmd=="ucinewgame":
+                    self.stop(); self.board=chess.Board()
+                elif cmd=="quit":
+                    break
+            except Exception as exc:
+                self.send("info string command error: "+str(exc).replace("\n"," "))
+        self.stop()
+        if self.engine: self.engine.quit()
+
+if __name__ == "__main__":
+    UCI().run()
