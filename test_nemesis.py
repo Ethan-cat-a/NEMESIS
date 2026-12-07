@@ -5,7 +5,7 @@ import sys
 import unittest
 import chess
 import chess.engine
-from nemesis import BOOK, LINES, key, select, stockfish_path, complete_candidates
+from nemesis import BOOK, LINES, key, select, stockfish_path, complete_candidates, pawn_pressure, rook_invasion, siege_features, siege_bonus, tactical_pressure
 
 class TestNemesis(unittest.TestCase):
     def test_book_legal(self):
@@ -28,6 +28,35 @@ class TestNemesis(unittest.TestCase):
             {"pv":[b.parse_san("e4")],"score":chess.engine.PovScore(chess.engine.Cp(0),chess.WHITE)},
         ]
         self.assertEqual(select(b,infos,40)[0],b.parse_san("d4"))
+    def test_supported_pawn_wedge(self):
+        b=chess.Board("4k3/8/8/4P3/3P4/8/8/6K1 w - - 0 1")
+        self.assertTrue(b.is_valid())
+        self.assertGreater(pawn_pressure(b,chess.WHITE),0)
+        self.assertEqual(pawn_pressure(b,chess.WHITE),pawn_pressure(b.mirror(),chess.BLACK))
+    def test_rook_invasion(self):
+        b=chess.Board("4k3/8/8/8/8/8/R7/6K1 w - - 0 1")
+        move=b.parse_san("Ra7")
+        after=b.copy(); after.push(move)
+        self.assertGreater(rook_invasion(after,chess.WHITE),rook_invasion(b,chess.WHITE))
+        self.assertEqual(rook_invasion(after,chess.WHITE),rook_invasion(after.mirror(),chess.BLACK))
+        self.assertGreater(siege_features(b,move)["rooks"],0)
+    def test_check_not_counted_as_suffocation(self):
+        b=chess.Board("4k3/8/8/8/8/8/R7/6K1 w - - 0 1")
+        self.assertEqual(siege_features(b,b.parse_san("Ra8+"))["restriction"],0)
+    def test_siege_gate_and_zero_loss(self):
+        b=chess.Board()
+        moves=[b.parse_san("Nf3"),b.parse_san("e4")]
+        infos=[{"pv":[m],"score":chess.engine.PovScore(chess.engine.Cp(cp),chess.WHITE)}
+               for m,cp in zip(moves,[50,49])]
+        for strength in [0,50,100]:
+            self.assertEqual(select(b,infos,0,strength)[0],moves[0])
+            self.assertLessEqual(abs(siege_bonus(b,moves[1],"observer")),45)
+    def test_precision_uses_best_move(self):
+        b=chess.Board("4k3/8/8/8/8/8/R7/6K1 w - - 0 1")
+        moves=[b.parse_san("Ra3"),b.parse_san("Ra7")]
+        infos=[{"pv":[m],"score":chess.engine.PovScore(chess.engine.Cp(cp),chess.WHITE)}
+               for m,cp in zip(moves,[300,299])]
+        self.assertEqual(select(b,infos,40,100),(moves[0],"precision"))
     def test_mate_priority(self):
         b=chess.Board("7k/5Q2/6K1/8/8/8/8/8 w - - 0 1")
         mate=next(m for m in b.legal_moves if b.gives_check(m) and self.is_mate(b,m))
