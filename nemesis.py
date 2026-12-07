@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""NEMESIS 3.0 prototype: Stockfish-backed UCI engine, not a neural-net fork."""
+"""NEMESIS 3.1 Siege prototype: Stockfish-backed UCI engine, not a neural-net fork."""
 import os
 import sys
 import threading
@@ -7,7 +7,7 @@ import shutil
 import chess
 import chess.engine
 
-VERSION = "3.0.1-alpha"
+VERSION = "3.1.0-alpha"
 # Curated seed repertoire. Each entry is a legal SAN line, favoring one side.
 LINES = [
     ("w", "e4 e5 Nf3 Nc6 Bb5 a6 Ba4 Nf6 O-O Be7 Re1 b5 Bb3 d6 c3 O-O h3"),
@@ -77,7 +77,7 @@ def phase(board, evaluation):
         return "executioner"
     return "strangler"
 
-def style(board, move, mode):
+def legacy_style(board, move, mode):
     color = board.turn
     quiet = not board.is_capture(move) and not board.gives_check(move)
     baseline = zone_pressure(board, color)
@@ -95,20 +95,129 @@ def style(board, move, mode):
         return 12*pressure + 3*restrict + 7*latent + 5*quiet + 7*board.gives_check(move)
     return 0
 
-def select(board, infos, max_loss=40):
+def relative_rank(square, color):
+    rank = chess.square_rank(square)
+    return rank if color else 7-rank
+
+def pawn_pressure(board, color):
+    """Territorial pawn pressure, supported wedges and advanced passed pawns."""
+    pawns = board.pieces(chess.PAWN, color)
+    enemy = board.pieces(chess.PAWN, not color)
+    controlled = set()
+    value = 0
+    for sq in pawns:
+        rank = relative_rank(sq, color)
+        if rank >= 3:
+            controlled.update(t for t in board.attacks(sq) if relative_rank(t,color)>=4)
+        if rank >= 4 and board.is_attacked_by(color, sq):
+            value += 2*(rank-3)
+        passed = not any(abs(chess.square_file(sq)-chess.square_file(e))<=1
+                         and relative_rank(e,color)>rank for e in enemy)
+        if passed and rank >= 3:
+            value += rank-2
+    return value+len(controlled)
+
+def rook_invasion(board, color):
+    """Reward active rooks on open/semi-open files and the opposing seventh rank."""
+    own = board.pieces(chess.PAWN, color)
+    enemy = board.pieces(chess.PAWN, not color)
+    value = 0
+    for sq in board.pieces(chess.ROOK,color):
+        file = chess.square_file(sq)
+        if not any(chess.square_file(p)==file for p in own):
+            value += 2 if any(chess.square_file(p)==file for p in enemy) else 3
+        rank = relative_rank(sq,color)
+        if rank >= 5:
+            value += 2*(rank-4)
+            if board.is_attacked_by(color,sq):
+                value += 2
+    return value
+
+def tactical_pressure(board, color):
+    """Approximate multiple simultaneous threats; not a static exchange evaluator."""
+    total = 0
+    for sq,piece in board.piece_map().items():
+        if piece.color == color or piece.piece_type == chess.KING:
+            continue
+        attackers = board.attackers(color,sq)
+        if not attackers:
+            continue
+        defenders = board.attackers(not color,sq)
+        cheap = min(VALUES[board.piece_type_at(a)] if board.piece_type_at(a)!=chess.KING else 10 for a in attackers)
+        if not defenders or cheap < VALUES[piece.piece_type]:
+            total += min(5,VALUES[piece.piece_type])
+    return total
+
+def safe_reply_count(board):
+    """Count plausible replies, discounting undefended moves into cheaper attacks.
+    This is a positional proxy, not a proof that a reply is tactically sound.
+    """
+    color = board.turn
+    count = 0
+    for move in board.legal_moves:
+        p = board.piece_type_at(move.from_square)
+        if p == chess.KING or board.is_capture(move) or board.gives_check(move):
+            count += 1
+            continue
+        attackers = board.attackers(not color,move.to_square)
+        value = VALUES[p]
+        if not any((VALUES[board.piece_type_at(a)] if board.piece_type_at(a)!=chess.KING else 10)<value for a in attackers):
+            count += 1
+    return count
+
+def siege_features(board, move):
+    color = board.turn
+    after = board.copy(stack=False)
+    after.push(move)
+    before = board.copy(stack=False)
+    before.turn = not color
+    before.ep_square = None
+    # If the hypothetical opponent turn is invalid (e.g. a king is in check),
+    # omit the comparison rather than rewarding artificial forced responses.
+    restriction = 0
+    if not board.is_check() and not after.is_check() and before.is_valid():
+        restriction = safe_reply_count(before)-safe_reply_count(after)
+    return {
+        "pawns": pawn_pressure(after,color)-pawn_pressure(board,color),
+        "rooks": rook_invasion(after,color)-rook_invasion(board,color),
+        "restriction": restriction,
+        "threats": tactical_pressure(after,color)-tactical_pressure(board,color),
+        "counterplay": zone_pressure(board,not color)-zone_pressure(after,not color),
+        "king_pressure": zone_pressure(after,color)-zone_pressure(board,color),
+    }
+
+def siege_bonus(board, move, mode):
+    if mode == "precision":
+        return 0
+    f = siege_features(board,move)
+    weights = {
+        "observer": (4,2,1,2,4,2),
+        "strangler": (6,6,4,4,5,2),
+        "executioner": (3,7,2,6,3,7),
+    }[mode]
+    raw = sum(v*w for v,w in zip(f.values(),weights))
+    # A bounded bonus cannot replace the objective evaluation gate.
+    return max(-45,min(45,raw))
+
+def select(board, infos, max_loss=40, siege_strength=100):
     ranked = sorted(infos, key=lambda i:i["score"].pov(board.turn).score(mate_score=100000), reverse=True)
     best = ranked[0]
     best_score = best["score"].pov(board.turn).score(mate_score=100000)
     if any(i["score"].pov(board.turn).is_mate() for i in ranked) or best_score <= -250:
         return best["pv"][0], "precision"
     mode = phase(board, best_score)
-    cap = min(max_loss, {"observer":25, "strangler":40, "executioner":50, "precision":8}[mode])
+    if mode == "precision" or max_loss == 0:
+        return best["pv"][0], mode
+    cap = min(max_loss, {"observer":25, "strangler":40, "executioner":50}[mode])
     candidates = [i for i in ranked if best_score-i["score"].pov(board.turn).score(mate_score=100000) <= cap]
     def score(i):
         move = i["pv"][0]
         cp = i["score"].pov(board.turn).score(mate_score=100000)
         book_bonus = 55 if move in BOOK.get(key(board), ()) and mode == "observer" else 0
-        return cp + style(board, move, mode) + book_bonus
+        # Keep the baseline style selectable, while Siege adds positional features.
+        old = legacy_style(board,move,mode)
+        bonus = siege_bonus(board,move,mode)*siege_strength/100 if siege_strength else 0
+        return cp + old + bonus + book_bonus
     return max(candidates, key=score)["pv"][0], mode
 
 def stockfish_path():
@@ -144,6 +253,7 @@ class UCI:
         self.depth = 13
         self.loss = 40
         self.multipv = 6
+        self.siege_strength = 100
         self.threads = 1
         self.hash = 64
         self.lock = threading.Lock()
@@ -225,13 +335,16 @@ class UCI:
                         break
             coherent = complete_candidates(iterations, count)
             if coherent:
-                move, mode = select(board, coherent, self.loss)
+                move, mode = select(board, coherent, self.loss, self.siege_strength)
                 chosen = next(i for i in coherent if i["pv"][0] == move)
                 val = chosen["score"].pov(board.turn)
                 cp = val.score()
                 score = "mate "+str(val.mate()) if val.is_mate() else "cp "+str(cp)
                 self.send("info depth "+str(chosen.get("depth",0))+" score "+score+" pv "+" ".join(m.uci() for m in chosen["pv"]))
                 self.send("info string NEMESIS phase "+mode)
+                if self.siege_strength and mode != "precision":
+                    metrics = siege_features(board,move)
+                    self.send("info string Siege "+" ".join(f"{k}={v:+d}" for k,v in metrics.items()))
                 self.send("bestmove "+move.uci())
                 return
             raise RuntimeError("Stockfish returned no usable search result")
@@ -250,7 +363,7 @@ class UCI:
                 if cmd=="uci":
                     self.send("id name NEMESIS "+VERSION)
                     self.send("id author NOVA / Stockfish contributors")
-                    for name,default,lo,hi in [("Depth",13,1,40),("MaxLoss",40,0,100),("Candidates",6,1,12),("Threads",1,1,16),("Hash",64,16,1024)]:
+                    for name,default,lo,hi in [("Depth",13,1,40),("MaxLoss",40,0,100),("Candidates",6,1,12),("SiegeStrength",100,0,100),("Threads",1,1,16),("Hash",64,16,1024)]:
                         self.send(f"option name {name} type spin default {default} min {lo} max {hi}")
                     self.send("uciok")
                 elif cmd=="isready":
@@ -261,7 +374,7 @@ class UCI:
                 elif cmd=="setoption":
                     self.stop()
                     name=args[1].lower()
-                    attr,lo,hi={"depth":("depth",1,40),"maxloss":("loss",0,100),"candidates":("multipv",1,12),"threads":("threads",1,16),"hash":("hash",16,1024)}[name]
+                    attr,lo,hi={"depth":("depth",1,40),"maxloss":("loss",0,100),"candidates":("multipv",1,12),"siegestrength":("siege_strength",0,100),"threads":("threads",1,16),"hash":("hash",16,1024)}[name]
                     setattr(self,attr,max(lo,min(hi,int(args[-1]))))
                 elif cmd=="position":
                     self.stop(); self.position(args)
