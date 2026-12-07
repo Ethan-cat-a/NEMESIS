@@ -3,11 +3,11 @@
 import os
 import sys
 import threading
-import random
+import shutil
 import chess
 import chess.engine
 
-VERSION = "3.0.0-alpha"
+VERSION = "3.0.1-alpha"
 # Curated seed repertoire. Each entry is a legal SAN line, favoring one side.
 LINES = [
     ("w", "e4 e5 Nf3 Nc6 Bb5 a6 Ba4 Nf6 O-O Be7 Re1 b5 Bb3 d6 c3 O-O h3"),
@@ -111,6 +111,30 @@ def select(board, infos, max_loss=40):
         return cp + style(board, move, mode) + book_bonus
     return max(candidates, key=score)["pv"][0], mode
 
+def stockfish_path():
+    explicit = os.getenv("STOCKFISH_PATH")
+    if explicit:
+        return explicit
+    local = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor", "stockfish", "src", "stockfish")
+    for candidate in (local, shutil.which("stockfish"), "/usr/games/stockfish", "/opt/homebrew/bin/stockfish", "/usr/local/bin/stockfish"):
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    raise FileNotFoundError("Stockfish not found; install it or set STOCKFISH_PATH")
+
+def complete_candidates(iterations, count):
+    """Select the deepest complete MultiPV iteration, never mix search depths."""
+    for depth in sorted(iterations, reverse=True):
+        group = iterations[depth]
+        if all(i in group for i in range(1, count+1)):
+            result = [group[i] for i in range(1,count+1)]
+            if len({i["pv"][0] for i in result}) == count:
+                return result
+    # If stopped before the first complete iteration, use only the best line.
+    for depth in sorted(iterations, reverse=True):
+        if 1 in iterations[depth]:
+            return [iterations[depth][1]]
+    return []
+
 class UCI:
     def __init__(self):
         self.engine = None
@@ -123,13 +147,25 @@ class UCI:
         self.threads = 1
         self.hash = 64
         self.lock = threading.Lock()
+        self.game = object()
     def send(self, text):
         with self.lock:
             print(text, flush=True)
     def open(self):
         if self.engine is None:
-            self.engine = chess.engine.SimpleEngine.popen_uci(os.environ.get("STOCKFISH_PATH", "stockfish"))
-        self.engine.configure({"Threads":self.threads, "Hash":self.hash})
+            engine = chess.engine.SimpleEngine.popen_uci(stockfish_path(), timeout=10)
+            try:
+                if "stockfish" not in engine.id.get("name", "").lower():
+                    raise RuntimeError("Configured backend is not Stockfish")
+                engine.configure({"Threads":self.threads, "Hash":self.hash})
+                engine.ping()
+            except Exception:
+                engine.close()
+                raise
+            self.engine = engine
+            self.send("info string backend "+engine.id.get("name", "Stockfish"))
+        else:
+            self.engine.configure({"Threads":self.threads, "Hash":self.hash})
     def stop(self):
         self.cancel.set()
         if self.thread is not None:
@@ -177,29 +213,34 @@ class UCI:
             budget = min(3000, max(5, budget))
             self.open()
             limit = chess.engine.Limit(time=budget/1000, depth=min(self.depth, fields.get("depth",self.depth)), nodes=fields.get("nodes"))
-            latest = {}
-            with self.engine.analysis(board, limit, multipv=min(self.multipv,len(roots)), root_moves=roots) as analysis:
+            iterations = {}
+            count = min(self.multipv, len(roots))
+            with self.engine.analysis(board, limit, multipv=count, root_moves=roots, game=self.game) as analysis:
                 for info in analysis:
                     if "pv" in info and "score" in info and info["pv"]:
-                        latest[info.get("multipv",1)] = info
+                        if not info.get("lowerbound") and not info.get("upperbound") and info["pv"][0] in roots:
+                            iterations.setdefault(info.get("depth",0), {})[info.get("multipv",1)] = info
                     if self.cancel.is_set():
                         analysis.stop()
                         break
-            # Use only complete, same-depth candidates so a partial iteration cannot distort the gate.
-            if latest:
-                depth = min(i.get("depth",0) for i in latest.values())
-                coherent = [i for i in latest.values() if i.get("depth",0)==depth]
-                if len(coherent)!=len(latest):
-                    coherent = [latest[1]] if 1 in latest else []
-                if coherent:
-                    move, mode = select(board, coherent, self.loss)
-                    self.send("info string NEMESIS phase "+mode)
-                    self.send("bestmove "+move.uci())
-                    return
-            self.send("bestmove "+roots[0].uci())
+            coherent = complete_candidates(iterations, count)
+            if coherent:
+                move, mode = select(board, coherent, self.loss)
+                chosen = next(i for i in coherent if i["pv"][0] == move)
+                val = chosen["score"].pov(board.turn)
+                cp = val.score()
+                score = "mate "+str(val.mate()) if val.is_mate() else "cp "+str(cp)
+                self.send("info depth "+str(chosen.get("depth",0))+" score "+score+" pv "+" ".join(m.uci() for m in chosen["pv"]))
+                self.send("info string NEMESIS phase "+mode)
+                self.send("bestmove "+move.uci())
+                return
+            raise RuntimeError("Stockfish returned no usable search result")
         except Exception as exc:
             self.send("info string engine error: "+str(exc).replace("\n"," "))
-            self.send("bestmove "+(roots[0].uci() if roots else "0000"))
+            if self.engine:
+                self.engine.close()
+                self.engine = None
+            self.send("bestmove 0000")
     def run(self):
         for raw in sys.stdin:
             parts=raw.strip().split()
@@ -209,15 +250,17 @@ class UCI:
                 if cmd=="uci":
                     self.send("id name NEMESIS "+VERSION)
                     self.send("id author NOVA / Stockfish contributors")
-                    for name,default,lo,hi in [("Depth",13,1,40),("MaxLoss",40,0,100),("MultiPV",6,1,12),("Threads",1,1,16),("Hash",64,16,1024)]:
+                    for name,default,lo,hi in [("Depth",13,1,40),("MaxLoss",40,0,100),("Candidates",6,1,12),("Threads",1,1,16),("Hash",64,16,1024)]:
                         self.send(f"option name {name} type spin default {default} min {lo} max {hi}")
                     self.send("uciok")
                 elif cmd=="isready":
+                    self.open()
+                    self.engine.ping()
                     self.send("readyok")
                 elif cmd=="setoption":
                     self.stop()
                     name=args[1].lower()
-                    attr,lo,hi={"depth":("depth",1,40),"maxloss":("loss",0,100),"multipv":("multipv",1,12),"threads":("threads",1,16),"hash":("hash",16,1024)}[name]
+                    attr,lo,hi={"depth":("depth",1,40),"maxloss":("loss",0,100),"candidates":("multipv",1,12),"threads":("threads",1,16),"hash":("hash",16,1024)}[name]
                     setattr(self,attr,max(lo,min(hi,int(args[-1]))))
                 elif cmd=="position":
                     self.stop(); self.position(args)
@@ -228,11 +271,13 @@ class UCI:
                 elif cmd=="stop":
                     self.stop()
                 elif cmd=="ucinewgame":
-                    self.stop(); self.board=chess.Board()
+                    self.stop(); self.board=chess.Board(); self.game=object()
                 elif cmd=="quit":
                     break
             except Exception as exc:
                 self.send("info string command error: "+str(exc).replace("\n"," "))
+                if cmd == "isready":
+                    return
         self.stop()
         if self.engine: self.engine.quit()
 
