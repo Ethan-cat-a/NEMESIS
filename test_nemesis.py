@@ -5,7 +5,7 @@ import sys
 import unittest
 import chess
 import chess.engine
-from nemesis import BOOK, LINES, key, select
+from nemesis import BOOK, LINES, key, select, stockfish_path, complete_candidates
 
 class TestNemesis(unittest.TestCase):
     def test_book_legal(self):
@@ -38,10 +38,20 @@ class TestNemesis(unittest.TestCase):
     @staticmethod
     def is_mate(b,m):
         c=b.copy(); c.push(m); return c.is_checkmate()
+    def test_complete_iterations(self):
+        a={"pv":[chess.Move.from_uci("e2e4")]}
+        b={"pv":[chess.Move.from_uci("d2d4")]}
+        self.assertEqual(complete_candidates({10:{1:a,2:b},11:{1:b}},2),[a,b])
+        self.assertEqual(complete_candidates({11:{1:a}},2),[a])
+        self.assertEqual(complete_candidates({10:{1:a,2:a},11:{1:b}},2),[b])
     def test_uci_smoke(self):
-        path=os.getenv("STOCKFISH_PATH","stockfish")
-        if not (os.path.isfile(path) or shutil.which(path)):
+        try:
+            path=stockfish_path()
+        except FileNotFoundError:
+            if os.getenv("REQUIRE_STOCKFISH") == "1":
+                raise
             self.skipTest("Stockfish not installed")
+        self.assertTrue(os.path.isfile(path) or shutil.which(path))
         engine=chess.engine.SimpleEngine.popen_uci([sys.executable,os.path.join(os.path.dirname(__file__),"nemesis.py")])
         try:
             b=chess.Board()
