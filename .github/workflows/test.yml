@@ -10,8 +10,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: sudo apt-get update && sudo apt-get install -y stockfish
+      - run: bash scripts/install-stockfish.sh
       - run: pip install -r requirements.txt
       - run: python -m unittest -v test_nemesis
         env:
-          STOCKFISH_PATH: /usr/games/stockfish
+          REQUIRE_STOCKFISH: '1'
+          STOCKFISH_PATH: ${{ github.workspace }}/vendor/stockfish/src/stockfish
