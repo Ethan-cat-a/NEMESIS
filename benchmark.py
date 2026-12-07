@@ -12,6 +12,8 @@ def main():
     p.add_argument("--pairs",type=int,default=5)
     p.add_argument("--ms",type=int,default=500)
     p.add_argument("--pgn",default="benchmark.pgn")
+    p.add_argument("--siege-strength",type=int,choices=range(101),default=100)
+    p.add_argument("--max-loss",type=int,choices=range(101),default=40)
     a=p.parse_args()
     if a.pairs<1 or not 100<=a.ms<=3000:
         p.error("use at least one pair and 100–3000 ms per move")
@@ -22,7 +24,7 @@ def main():
     try:
         sf=chess.engine.SimpleEngine.popen_uci(stockfish_path())
         sf.configure({"Threads":1,"Hash":64})
-        nem.configure({"Threads":1,"Hash":64,"Depth":40,"MaxLoss":40,"Candidates":6})
+        nem.configure({"Threads":1,"Hash":64,"Depth":40,"MaxLoss":a.max_loss,"Candidates":6,"SiegeStrength":a.siege_strength})
         print("Baseline:",sf.id,"NEMESIS:",nem.id,flush=True)
         with open(a.pgn,"w",encoding="utf-8") as out:
             for pair in range(a.pairs):
@@ -34,6 +36,9 @@ def main():
                     game.headers["White"]="NEMESIS" if color else sf.id["name"]
                     game.headers["Black"]=sf.id["name"] if color else "NEMESIS"
                     game.headers["Event"]="NEMESIS equal-time benchmark"
+                    game.headers["SiegeStrength"]=str(a.siege_strength)
+                    game.headers["MaxLoss"]=str(a.max_loss)
+                    game.headers["MoveTimeMs"]=str(a.ms)
                     node=game.end()
                     token=object()
                     while not b.is_game_over(claim_draw=True) and b.ply()<400:
