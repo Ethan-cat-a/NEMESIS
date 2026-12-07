@@ -1,6 +1,19 @@
-# NEMESIS 3.0.1 — Inevitability (alpha)
+# NEMESIS 3.1.0 — Siege (alpha)
 
 A standalone standard-chess UCI engine with Stockfish as its tactical search backend. NEMESIS is a new move-selection layer, not a renamed Stockfish binary or a retrained NNUE. Target: approximately 2500 Lichess rating after calibration; no rating or benchmark has yet been established.
+
+## New in 3.1 — Siege Doctrine
+
+- Pawn pressure: favors supported advanced pawns, territorial control and passed pawns.
+- Rook infiltration: rewards open/semi-open files and deep penetration.
+- Defensive difficulty: estimates plausible enemy replies using a cheap mobility proxy, and avoids mistaking checks for positional suffocation.
+- Tactical pressure: recognizes simultaneous threats to valuable or undefended pieces, without claiming a forced tactical win.
+- Counterplay suppression: favors reducing pressure against its own king.
+- Precision mode: selects the top Stockfish result in winning or simplified positions. MaxLoss=0 also disables stylistic departures.
+- SiegeStrength (0–100) controls the new bounded bonus; zero disables the new features but retains legacy style and the updated precision guard. The exact previous engine is preserved on branch `baseline-3.0.1`.
+- Diagnostic UCI lines report the selected move's Siege feature deltas.
+
+These are handcrafted positional proxies within a Stockfish evaluation guard, not a new neural network or proof of stronger play. The previously tested ACAS personality is separate and unchanged.
 
 ## Design
 
@@ -46,6 +59,7 @@ engine:
     Depth: 13
     MaxLoss: 40
     Candidates: 6
+    SiegeStrength: 100
     Threads: 1
     Hash: 64
 ```
@@ -58,7 +72,8 @@ The backend is persistent. NEMESIS collects Stockfish's internal MultiPV results
 Run an equal-move-time paired comparison after installing Stockfish and Python dependencies:
 
 ```sh
-python benchmark.py --pairs 5 --ms 500 --pgn benchmark.pgn
+python benchmark.py --pairs 5 --ms 500 --siege-strength 100 --pgn siege.pgn
+python benchmark.py --pairs 5 --ms 500 --siege-strength 0 --pgn legacy-style.pgn
 ```
 
 Each opening is played once per color with one thread and 64 MB hash per engine. Results measure this local configuration only, not an established Lichess rating. The benchmark does not use ACAS PBIN; the original ACAS personality remains a separate implementation.
