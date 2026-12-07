@@ -254,8 +254,9 @@ class UCI:
                         self.send(f"option name {name} type spin default {default} min {lo} max {hi}")
                     self.send("uciok")
                 elif cmd=="isready":
-                    self.open()
-                    self.engine.ping()
+                    if not (self.thread and self.thread.is_alive()):
+                        self.open()
+                        self.engine.ping()
                     self.send("readyok")
                 elif cmd=="setoption":
                     self.stop()
