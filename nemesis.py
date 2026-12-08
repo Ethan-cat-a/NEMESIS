@@ -4,10 +4,11 @@ import os
 import sys
 import threading
 import shutil
+import time
 import chess
 import chess.engine
 
-VERSION = "3.1.0-alpha"
+VERSION = "3.2.0-alpha"
 # Curated seed repertoire. Each entry is a legal SAN line, favoring one side.
 LINES = [
     ("w", "e4 e5 Nf3 Nc6 Bb5 a6 Ba4 Nf6 O-O Be7 Re1 b5 Bb3 d6 c3 O-O h3"),
@@ -199,7 +200,52 @@ def siege_bonus(board, move, mode):
     # A bounded bonus cannot replace the objective evaluation gate.
     return max(-45,min(45,raw))
 
-def select(board, infos, max_loss=40, siege_strength=100):
+def reply_difficulty(scores):
+    """Opponent-perspective centipawn scores from a comparable reply search."""
+    if len(scores)<2:
+        return 0
+    ordered = sorted(scores, reverse=True)
+    close = sum(ordered[0]-s <= 35 for s in ordered)
+    gap = min(100, ordered[0]-ordered[1])
+    return min(20, (len(ordered)-close)*3 + gap//10)
+
+def probe_replies(engine, board, infos, budget, cancel, game, max_loss):
+    """Bounded second-pass search. Missing or incomplete probes add no bonus."""
+    if budget < 0.09 or max_loss == 0:
+        return {}
+    ranked = sorted(infos,key=lambda i:i["score"].pov(board.turn).score(mate_score=100000),reverse=True)
+    best = ranked[0]["score"].pov(board.turn)
+    if best.is_mate() or any(i["score"].pov(board.turn).is_mate() for i in ranked):
+        return {}
+    cp = best.score()
+    mode = phase(board,cp)
+    if mode in ("observer","precision") or cp<=-250:
+        return {}
+    cap = min(max_loss,40 if mode=="strangler" else 50)
+    eligible = [i for i in ranked if cp-i["score"].pov(board.turn).score() <= cap
+                and not board.gives_check(i["pv"][0])][:3]
+    if len(eligible)<2:
+        return {}
+    deadline=time.monotonic()+budget
+    result={}
+    for i,info in enumerate(eligible):
+        remaining=deadline-time.monotonic()
+        if cancel.is_set() or remaining<0.025:
+            return {}
+        move=info["pv"][0]
+        child=board.copy()
+        child.push(move)
+        count=min(4,child.legal_moves.count())
+        if count<2 or child.is_game_over():
+            return {}
+        replies=engine.analyse(child,chess.engine.Limit(depth=6,time=remaining/(len(eligible)-i)),multipv=count,game=game)
+        if len(replies)!=count or any(r.get("depth")!=6 or r.get("lowerbound") or r.get("upperbound") or
+                "score" not in r or r["score"].pov(child.turn).is_mate() for r in replies):
+            return {}
+        result[move]=reply_difficulty([r["score"].pov(child.turn).score() for r in replies])
+    return result
+
+def select(board, infos, max_loss=40, siege_strength=100, reply_bonus=None):
     ranked = sorted(infos, key=lambda i:i["score"].pov(board.turn).score(mate_score=100000), reverse=True)
     best = ranked[0]
     best_score = best["score"].pov(board.turn).score(mate_score=100000)
@@ -217,7 +263,7 @@ def select(board, infos, max_loss=40, siege_strength=100):
         # Keep the baseline style selectable, while Siege adds positional features.
         old = legacy_style(board,move,mode)
         bonus = siege_bonus(board,move,mode)*siege_strength/100 if siege_strength else 0
-        return cp + old + bonus + book_bonus
+        return cp + old + bonus + book_bonus + (reply_bonus or {}).get(move,0)
     return max(candidates, key=score)["pv"][0], mode
 
 def stockfish_path():
@@ -254,6 +300,7 @@ class UCI:
         self.loss = 40
         self.multipv = 6
         self.siege_strength = 100
+        self.deception = 100
         self.threads = 1
         self.hash = 64
         self.lock = threading.Lock()
@@ -322,7 +369,10 @@ class UCI:
             budget = fields.get("movetime", 1000 if clock is None else min(max(10, clock-60), max(10, clock//30+inc//2)))
             budget = min(3000, max(5, budget))
             self.open()
-            limit = chess.engine.Limit(time=budget/1000, depth=min(self.depth, fields.get("depth",self.depth)), nodes=fields.get("nodes"))
+            probe_enabled = self.deception and self.loss and budget>=800 and "nodes" not in fields and "depth" not in fields
+            started=time.monotonic()
+            reserve=budget/1000*0.25 if probe_enabled else 0
+            limit = chess.engine.Limit(time=budget/1000-reserve, depth=min(self.depth, fields.get("depth",self.depth)), nodes=fields.get("nodes"))
             iterations = {}
             count = min(self.multipv, len(roots))
             with self.engine.analysis(board, limit, multipv=count, root_moves=roots, game=self.game) as analysis:
@@ -335,7 +385,14 @@ class UCI:
                         break
             coherent = complete_candidates(iterations, count)
             if coherent:
-                move, mode = select(board, coherent, self.loss, self.siege_strength)
+                bonus={}
+                if probe_enabled and not self.cancel.is_set():
+                    remaining=min(reserve,max(0,budget/1000-(time.monotonic()-started)-0.02))
+                    bonus=probe_replies(self.engine,board,coherent,remaining,self.cancel,self.game,self.loss)
+                    bonus={m:v*self.deception/100 for m,v in bonus.items()}
+                move, mode = select(board, coherent, self.loss, self.siege_strength, bonus)
+                if bonus:
+                    self.send("info string Deception "+" ".join(f"{m.uci()}={v:.1f}" for m,v in bonus.items()))
                 chosen = next(i for i in coherent if i["pv"][0] == move)
                 val = chosen["score"].pov(board.turn)
                 cp = val.score()
@@ -363,7 +420,7 @@ class UCI:
                 if cmd=="uci":
                     self.send("id name NEMESIS "+VERSION)
                     self.send("id author NOVA / Stockfish contributors")
-                    for name,default,lo,hi in [("Depth",13,1,40),("MaxLoss",40,0,100),("Candidates",6,1,12),("SiegeStrength",100,0,100),("Threads",1,1,16),("Hash",64,16,1024)]:
+                    for name,default,lo,hi in [("Depth",13,1,40),("MaxLoss",40,0,100),("Candidates",6,1,12),("SiegeStrength",100,0,100),("Deception",100,0,100),("Threads",1,1,16),("Hash",64,16,1024)]:
                         self.send(f"option name {name} type spin default {default} min {lo} max {hi}")
                     self.send("uciok")
                 elif cmd=="isready":
@@ -374,7 +431,7 @@ class UCI:
                 elif cmd=="setoption":
                     self.stop()
                     name=args[1].lower()
-                    attr,lo,hi={"depth":("depth",1,40),"maxloss":("loss",0,100),"candidates":("multipv",1,12),"siegestrength":("siege_strength",0,100),"threads":("threads",1,16),"hash":("hash",16,1024)}[name]
+                    attr,lo,hi={"depth":("depth",1,40),"maxloss":("loss",0,100),"candidates":("multipv",1,12),"siegestrength":("siege_strength",0,100),"deception":("deception",0,100),"threads":("threads",1,16),"hash":("hash",16,1024)}[name]
                     setattr(self,attr,max(lo,min(hi,int(args[-1]))))
                 elif cmd=="position":
                     self.stop(); self.position(args)
