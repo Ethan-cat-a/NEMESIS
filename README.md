@@ -1,4 +1,12 @@
-# NEMESIS 3.1.0 — Siege (alpha)
+# NEMESIS 3.2.0 — Deception (alpha)
+
+<p align="center"><img src="assets/siege-logo.webp" width="144" alt="NEMESIS Siege mascot artwork"></p>
+
+*Siege-era mascot artwork, retained as the visual identity for Deception.*
+
+## New in 3.2 — Deception
+
+NEMESIS reserves up to 25% of its allocated search time on longer moves (800 ms or more) to investigate up to three non-checking candidates. Stockfish searches the opponent's best four replies at depth 6. Only complete, comparable reply searches contribute a bounded bonus of up to 20 points for moves with fewer near-best defenses or a large gap between the best and second-best reply. The root evaluation-loss guard still applies. The `Deception` UCI option (0–100) controls this bonus; 0 disables the extra search. These are practical difficulty proxies, not a calibrated human error probability. The 3.1 baseline is preserved on branch `baseline-3.1.0`.
 
 A standalone standard-chess UCI engine with Stockfish as its tactical search backend. NEMESIS is a new move-selection layer, not a renamed Stockfish binary or a retrained NNUE. Target: approximately 2500 Lichess rating after calibration; no rating or benchmark has yet been established.
 
@@ -60,6 +68,7 @@ engine:
     MaxLoss: 40
     Candidates: 6
     SiegeStrength: 100
+    Deception: 100
     Threads: 1
     Hash: 64
 ```
