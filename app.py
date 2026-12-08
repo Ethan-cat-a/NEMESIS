@@ -6,6 +6,7 @@ import urllib.request
 import urllib.parse
 import chess
 import chess.engine
+import chess.pgn
 from flask import Flask, request, jsonify, send_file
 from nemesis import VERSION, select, phase, reply_difficulty
 
@@ -98,7 +99,12 @@ def health():
 @app.post("/api/state")
 def game_state():
     try:
-        return jsonify(state(board_from(request.get_json())))
+        board=board_from(request.get_json())
+        result=state(board)
+        if board.move_stack:
+            move=board.pop()
+            result["san"]=board.san(move)
+        return jsonify(result)
     except (ValueError, TypeError, KeyError, AttributeError):
         return jsonify(error="Invalid chess move history"),400
 
@@ -140,6 +146,25 @@ def choose():
         return jsonify(move=move.uci(),san=san,phase=mode,deception=bool(bonus),state=state(board))
     except (ValueError, TypeError, KeyError, AttributeError):
         return jsonify(error="Invalid search result"),400
+
+@app.post("/api/pgn")
+def export_pgn():
+    try:
+        data=request.get_json()
+        board=board_from(data)
+        game=chess.pgn.Game.from_board(board)
+        player=data.get("player")
+        if player not in ("white","black"):
+            raise ValueError()
+        game.headers["Event"]="NEMESIS Arena"
+        game.headers["White"]="Challenger" if player=="white" else "NEMESIS"
+        game.headers["Black"]="NEMESIS" if player=="white" else "Challenger"
+        result=data.get("result")
+        if result in ("1-0","0-1","1/2-1/2"):
+            game.headers["Result"]=result
+        return jsonify(pgn=str(game))
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return jsonify(error="Invalid game"),400
 
 @app.post("/api/lichess")
 def lichess_identity():
