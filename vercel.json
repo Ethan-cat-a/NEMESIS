@@ -1,4 +1,9 @@
 {
   "framework": "flask",
-  "buildCommand": "python3 build_web.py"
+  "buildCommand": "python3 build_web.py",
+  "functions": {
+    "app.py": {
+      "includeFiles": "engine_assets/**"
+    }
+  }
 }
