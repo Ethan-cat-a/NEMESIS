@@ -7,7 +7,7 @@ import urllib.parse
 import chess
 import chess.engine
 import chess.pgn
-from flask import Flask, request, jsonify, send_file
+from flask import Flask, request, jsonify, send_file, Response, abort
 from nemesis import VERSION, select, phase, reply_difficulty
 
 app = Flask(__name__)
@@ -91,6 +91,47 @@ def index():
 @app.get("/mascot.webp")
 def mascot():
     return send_file(BASE / "assets" / "siege-logo.webp")
+
+# The build creates these in a bundled directory, not the static output.
+ENGINE=BASE / "engine_assets"
+WORKER_PREFIX=r"""
+const arenaFetch=self.fetch.bind(self);
+self.fetch=async function(input,init){
+  const url=typeof input==="string"?input:(input.url||String(input));
+  if(url.includes("stockfish-18-lite-single.wasm")){
+    const chunks=await Promise.all([0,1,2].map(async n=>{
+      const response=await arenaFetch("/engine/part/"+n);
+      if(!response.ok)throw Error("Engine asset unavailable");
+      return response.arrayBuffer();
+    }));
+    return new Response(new Blob(chunks),{headers:{"Content-Type":"application/wasm"}});
+  }
+  return arenaFetch(input,init);
+};
+"""
+
+@app.get("/engine/stockfish-18-lite-single.js")
+def worker_js():
+    source=ENGINE / "stockfish-18-lite-single.js"
+    if not source.is_file():
+        abort(503)
+    return Response(WORKER_PREFIX+"\n"+source.read_text(),mimetype="text/javascript",
+                    headers={"Cache-Control":"public, max-age=86400"})
+
+@app.get("/engine/part/<int:index>")
+def wasm_part(index):
+    source=ENGINE / "stockfish-18-lite-single.wasm"
+    if index not in (0,1,2) or not source.is_file():
+        abort(404)
+    with source.open("rb") as f:
+        f.seek(index*3000000)
+        data=f.read(3000000)
+    return Response(data,mimetype="application/octet-stream",headers={"Cache-Control":"public, max-age=86400"})
+
+@app.get("/engine/SOURCE.txt")
+@app.get("/engine/COPYING.txt")
+def engine_license():
+    return send_file(ENGINE / request.path.rsplit("/",1)[1],mimetype="text/plain")
 
 @app.get("/api/health")
 def health():
