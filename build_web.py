@@ -1,6 +1,6 @@
 """Install the pinned Stockfish.js browser build from the npm registry."""
 import io, pathlib, tarfile, urllib.request
-out=pathlib.Path("public/engine")
+out=pathlib.Path("engine_assets")
 out.mkdir(parents=True,exist_ok=True)
 version="18.0.5"
 names=("stockfish-18-lite-single.js","stockfish-18-lite-single.wasm")
@@ -34,4 +34,4 @@ except Exception as exc:
         (out/"COPYING.txt").write_bytes(tar.extractfile(license_file).read() if license_file else get("https://www.gnu.org/licenses/gpl-3.0.txt"))
 for name in names:
     print("Installed",name,(out/name).stat().st_size)
-(out/"SOURCE.txt").write_text("Stockfish.js 18.0.5, GPL-3.0. Unmodified browser build.\nSource and build instructions: https://github.com/nmrugg/stockfish.js/tree/v18.0.5\nUpstream: https://github.com/official-stockfish/Stockfish/tree/sf_18\nLicense: /engine/COPYING.txt\n")
+(out/"SOURCE.txt").write_text("Stockfish.js 18.0.5, GPL-3.0. Unmodified Stockfish binary; the website prepends a fetch wrapper to the JS loader to deliver the binary in chunks.\nSource and build instructions: https://github.com/nmrugg/stockfish.js/tree/v18.0.5\nUpstream: https://github.com/official-stockfish/Stockfish/tree/sf_18\nLicense: /engine/COPYING.txt\n")
