@@ -5,7 +5,7 @@ import sys
 import unittest
 import chess
 import chess.engine
-from nemesis import BOOK, LINES, key, select, stockfish_path, complete_candidates, pawn_pressure, rook_invasion, siege_features, siege_bonus, tactical_pressure
+from nemesis import BOOK, LINES, key, select, stockfish_path, complete_candidates, pawn_pressure, rook_invasion, siege_features, siege_bonus, tactical_pressure, reply_difficulty
 
 class TestNemesis(unittest.TestCase):
     def test_book_legal(self):
@@ -57,6 +57,18 @@ class TestNemesis(unittest.TestCase):
         infos=[{"pv":[m],"score":chess.engine.PovScore(chess.engine.Cp(cp),chess.WHITE)}
                for m,cp in zip(moves,[300,299])]
         self.assertEqual(select(b,infos,40,100),(moves[0],"precision"))
+    def test_reply_difficulty(self):
+        self.assertEqual(reply_difficulty([50,49,48,47]),0)
+        self.assertGreater(reply_difficulty([50,-50,-70,-90]),reply_difficulty([50,49,48,47]))
+        self.assertLessEqual(reply_difficulty([1000,-1000,-2000,-3000]),20)
+        self.assertEqual(reply_difficulty([50]),0)
+    def test_deception_does_not_bypass_guard(self):
+        b=chess.Board()
+        a,z=b.parse_san("Nf3"),b.parse_san("e4")
+        infos=[{"pv":[m],"score":chess.engine.PovScore(chess.engine.Cp(cp),b.turn)}
+               for m,cp in [(a,100),(z,50)]]
+        self.assertEqual(select(b,infos,40,100,{z:20})[0],a)
+        self.assertEqual(select(b,infos,0,100,{z:20})[0],a)
     def test_mate_priority(self):
         b=chess.Board("7k/5Q2/6K1/8/8/8/8/8 w - - 0 1")
         mate=next(m for m in b.legal_moves if b.gives_check(m) and self.is_mate(b,m))
