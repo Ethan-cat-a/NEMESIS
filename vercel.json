@@ -1,0 +1,4 @@
+{
+  "framework": "flask",
+  "buildCommand": "python3 build_web.py"
+}
