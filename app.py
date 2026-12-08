@@ -1,0 +1,174 @@
+"""NEMESIS Arena: HTTP rules and original Python move selection."""
+from pathlib import Path
+import re
+import json
+import urllib.request
+import urllib.parse
+import chess
+import chess.engine
+from flask import Flask, request, jsonify, send_file
+from nemesis import VERSION, select, phase, reply_difficulty
+
+app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 32768
+BASE = Path(__file__).resolve().parent
+CLIENT_ID = "nemesis-arena"
+
+@app.after_request
+def headers(response):
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    if request.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+def board_from(data):
+    moves = data.get("moves", [])
+    if not isinstance(moves, list) or len(moves) > 1000:
+        raise ValueError("Invalid move history")
+    board = chess.Board()
+    for move in moves:
+        if not isinstance(move, str) or not re.fullmatch(r"[a-h][1-8][a-h][1-8][qrbn]?", move):
+            raise ValueError("Invalid move")
+        if board.is_game_over():
+            raise ValueError("Game already ended")
+        board.push_uci(move)
+    return board
+
+def state(board):
+    outcome = board.outcome(claim_draw=True)
+    return {"fen": board.fen(), "turn": "white" if board.turn else "black",
+            "pieces": {chess.square_name(s): p.symbol() for s,p in board.piece_map().items()},
+            "legal": [] if outcome else [m.uci() for m in board.legal_moves],
+            "check": board.is_check(),
+            "result": outcome.result() if outcome else None,
+            "reason": outcome.termination.name.lower().replace("_"," ") if outcome else None}
+
+def parse_infos(board, rows, maximum=6):
+    if not isinstance(rows, list) or not 1 <= len(rows) <= maximum:
+        raise ValueError("Invalid search result")
+    infos, seen = [], set()
+    for row in rows:
+        move = board.parse_uci(row["move"])
+        if move in seen:
+            raise ValueError("Duplicate candidate")
+        seen.add(move)
+        value = row["score"]
+        if type(value) is not int or abs(value) > 100000 or row["kind"] not in ("cp", "mate"):
+            raise ValueError("Invalid evaluation")
+        score = chess.engine.Cp(value) if row["kind"] == "cp" else chess.engine.Mate(value)
+        infos.append({"pv":[move], "score":chess.engine.PovScore(score, board.turn)})
+    return infos
+
+def targets(board, infos):
+    ranked = sorted(infos,key=lambda i:i["score"].pov(board.turn).score(mate_score=100000),reverse=True)
+    best = ranked[0]["score"].pov(board.turn)
+    if any(i["score"].pov(board.turn).is_mate() for i in ranked):
+        return []
+    cp = best.score()
+    mode = phase(board,cp)
+    if mode in ("observer","precision") or cp <= -250:
+        return []
+    eligible = [i["pv"][0] for i in ranked if cp-i["score"].pov(board.turn).score() <= 40
+                and not board.gives_check(i["pv"][0])][:3]
+    if len(eligible)<2:
+        return []
+    result=[]
+    for move in eligible:
+        child=board.copy()
+        child.push(move)
+        count=min(4,child.legal_moves.count())
+        if count<2 or child.is_game_over():
+            return []
+        result.append({"move":move.uci(),"count":count})
+    return result
+
+@app.get("/")
+def index():
+    return send_file(BASE / "arena.html")
+
+@app.get("/mascot.webp")
+def mascot():
+    return send_file(BASE / "assets" / "siege-logo.webp")
+
+@app.get("/api/health")
+def health():
+    return jsonify(ok=True, version=VERSION, engine="Stockfish 18 browser + NEMESIS Python selection")
+
+@app.post("/api/state")
+def game_state():
+    try:
+        return jsonify(state(board_from(request.get_json())))
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return jsonify(error="Invalid chess move history"),400
+
+@app.post("/api/plan")
+def plan():
+    try:
+        data=request.get_json()
+        board=board_from(data)
+        infos=parse_infos(board,data["candidates"])
+        return jsonify(targets=targets(board,infos))
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return jsonify(error="Invalid search candidates"),400
+
+@app.post("/api/choose")
+def choose():
+    try:
+        data=request.get_json()
+        board=board_from(data)
+        if board.is_game_over(claim_draw=True):
+            raise ValueError("Game ended")
+        infos=parse_infos(board,data["candidates"])
+        expected=targets(board,infos)
+        supplied=data.get("probes",{})
+        bonus={}
+        if expected and isinstance(supplied,dict) and set(supplied)=={x["move"] for x in expected}:
+            for item in expected:
+                child=board.copy()
+                move=board.parse_uci(item["move"])
+                child.push(move)
+                probe=supplied[item["move"]]
+                replies=parse_infos(child,probe["rows"],4)
+                if probe["depth"] != 6 or len(replies)!=item["count"] or any(i["score"].pov(child.turn).is_mate() for i in replies):
+                    bonus={}
+                    break
+                bonus[move]=reply_difficulty([i["score"].pov(child.turn).score() for i in replies])
+        move,mode=select(board,infos,reply_bonus=bonus)
+        san=board.san(move)
+        board.push(move)
+        return jsonify(move=move.uci(),san=san,phase=mode,deception=bool(bonus),state=state(board))
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return jsonify(error="Invalid search result"),400
+
+@app.post("/api/lichess")
+def lichess_identity():
+    # Public OAuth client, PKCE. No gameplay scopes, no retained access token.
+    try:
+        data=request.get_json()
+        code, verifier, redirect=data["code"],data["verifier"],data["redirect"]
+        if not isinstance(code,str) or not 1<=len(code)<=2048 or not re.fullmatch(r"[A-Za-z0-9._~-]{43,128}",verifier):
+            raise ValueError()
+        parsed=urllib.parse.urlparse(redirect)
+        if parsed.scheme!="https" or parsed.netloc!=request.host or parsed.path!="/" or parsed.query or parsed.fragment:
+            raise ValueError()
+        body=urllib.parse.urlencode({"grant_type":"authorization_code","code":code,"code_verifier":verifier,
+            "redirect_uri":redirect,"client_id":CLIENT_ID}).encode()
+        req=urllib.request.Request("https://lichess.org/api/token",data=body,headers={"Content-Type":"application/x-www-form-urlencoded","Accept":"application/json","User-Agent":"NEMESIS-Arena/1.0"})
+        with urllib.request.urlopen(req,timeout=10) as res:
+            token=json.load(res)["access_token"]
+        try:
+            auth={"Authorization":"Bearer "+token,"Accept":"application/json","User-Agent":"NEMESIS-Arena/1.0"}
+            with urllib.request.urlopen(urllib.request.Request("https://lichess.org/api/account",headers=auth),timeout=10) as res:
+                profile=json.load(res)
+        finally:
+            try:
+                urllib.request.urlopen(urllib.request.Request("https://lichess.org/api/token",headers={"Authorization":"Bearer "+token},method="DELETE"),timeout=5).close()
+            except Exception:
+                pass
+        return jsonify(username=profile["username"],id=profile["id"])
+    except Exception:
+        return jsonify(error="Lichess sign-in could not be completed. Please retry."),400
+
+if __name__=="__main__":
+    app.run(port=8000)
